@@ -1,0 +1,32 @@
+# Entorno virtual y caché de Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Archivos del asistente de IA / herramientas locales
+.agents/
+skills-lock.json
+
+# Configuraciones locales de hardware y calibración generadas en ejecución
+camara_config.json
+calibracion_tablero.json
+
+# Sistema operativo (macOS) y editores
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs y temporales
+*.log
