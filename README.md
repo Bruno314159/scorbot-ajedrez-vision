@@ -1,40 +1,133 @@
-# Detector de tablero por cámara
+# 🤖 Scorbot Chess Vision Controller
 
-Instalación y ejecución (primero entra en `Proyecto`, aunque la terminal esté en `Practica 1`):
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![OpenCV](https://img.shields.io/badge/OpenCV-4.8%2B-5C3EE8?logo=opencv&logoColor=white)](https://opencv.org/)
+[![PySerial](https://img.shields.io/badge/PySerial-3.5%2B-007ACC)](https://pyserial.readthedocs.io/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+
+Sistema integrado de **visión artificial**, **inteligencia artificial de ajedrez** y **control serial ACL** para jugar partidas completas *Persona vs IA* con un brazo robótico **Scorbot-ER** (Eshed Robotec).
+
+El sistema captura el tablero mediante una cámara USB o IP, rectifica la perspectiva a una vista cenital de `512×512 px`, reconoce la posición de las 64 casillas (`a1–h8`), valida jugadas legales con `python-chess`, calcula la respuesta mediante un motor Minimax/Negamax con poda Alfa-Beta (o Stockfish UCI si está instalado) y traduce cada movimiento a secuencias de comandos ACL listas para ejecutarse en el robot o en modo simulación.
+
+---
+
+## ✨ Características principales
+
+- **Calibración geométrica `512×512` (`deteccion_tablero.py`)**: detección de las 4 esquinas del tablero (automática con validación 8×8 o selección manual interactiva), diagnóstico de iluminación/contraste, rectificación por homografía a vista cenital, cálculo exacto del centro de cada casilla `a1–h8` y persistencia local en `calibracion_tablero.json`.
+- **Detección y seguimiento de partidas 8×8 (`CamTab.py` y `partida.py`)**: calibración por plantillas desde la posición inicial, filtrado por estabilidad temporal (evita falsos positivos al mover la mano), soporte de orientación dinámica (`blancas_abajo`) y validación de todas las reglas oficiales de ajedrez (capturas, enroque, promoción, captura al paso, jaque mate y tablas).
+- **Motor de ajedrez integrado (`motor_ajedrez.py`)**: búsqueda **Negamax / Minimax con poda Alfa-Beta**, ordenamiento heurístico MVV-LVA, búsqueda de quiescencia y tablas posicionales pieza-casilla (PST). Funciona 100 % en Python sin binarios externos y utiliza **Stockfish** automáticamente vía UCI si está disponible en el sistema.
+- **Control serial ACL seguro para Scorbot-ER (`comunicacion_serial.py` y `control_encoder.py`)**: comunicación a `9600 baudios (8N1)` con terminador estricto de retorno de carro (`\r`, evitando `\r\n`), generación automática de secuencias (`OPEN`, `MOVE`, `CLOSE`, `CON`, `COFF`), modo simulación sin hardware, GUI Tkinter de depuración manual y control fino por encoders/coordenadas cartesianas.
+- **Gestión robusta de cámaras en macOS**: selector interactivo persistido en `camara_config.json` y lectura de fotogramas con *timeout* para evitar bloqueos con *Continuity Camera* (iPhone).
+
+---
+
+## 🏗️ Arquitectura del proyecto
+
+| Archivo | Rol | Descripción |
+| :--- | :--- | :--- |
+| `CamTab.py` | **Orquestador principal y visión** | Flujo *Persona vs IA* en vivo y por turnos, calibración por plantillas, panel OpenCV interactivo, selección de cámara y configuración CLI (`--color`, `--simulacion`, `--scorbot`, `--puerto`, `--profundidad`). |
+| `deteccion_tablero.py` | **Calibración geométrica** | Clase `DetectorTablero` para detección de esquinas, diagnóstico de brillo/contraste, rectificación cenital `512×512`, mapeo de centros `a1–h8` y guardado/carga JSON. |
+| `partida.py` | **Lógica y estado de partida** | Clase `SeguimientoPartida`: orientación dinámica del tablero, deducción legal de jugadas desde matriz 8×8, turno de IA, tablero ASCII y detección de fin de partida. |
+| `motor_ajedrez.py` | **Motor de IA** | Clase `MotorAjedrez` con búsqueda Negamax + poda Alfa-Beta, quiescencia, evaluación material/posicional y soporte opcional para Stockfish UCI. |
+| `comunicacion_serial.py` | **Controlador ACL y GUI** | Clase `ControladorScorbot`, traductor `generar_secuencia_movimiento()`, envío seguro con `\r` (`enviar_instruccion()`), detección de puertos USB-Serial e interfaz Tkinter de depuración (`iniciar_gui()`). |
+| `control_encoder.py` | **Control de bajo nivel (CLI)** | Consola interactiva para desplazar ejes del Scorbot lentamente por pulsos de encoder (`SETPV`/`TEACHR`) o coordenadas cartesianas (`TEACH`). |
+| `test_camtab.py` | **Pruebas de visión** | Pruebas unitarias sin cámara sobre recortes seguros, calibración y reconocimiento con tableros sintéticos. |
+| `test_partida.py` | **Pruebas de reglas e IA** | Pruebas unitarias de estabilidad temporal, capturas, enroques, promociones y ciclo *Persona vs IA*. |
+| `test_vivo.py` | **Pruebas de interfaz y concurrencia** | Pruebas unitarias con *mocks* del panel en vivo, modo por turnos y aislamiento de Tkinter. |
+
+---
+
+## 📦 Requisitos e instalación
+
+- **Python 3.10+** (probado en macOS con entorno virtual `.venv`).
+- Dependencias declaradas en `requirements.txt`: `numpy`, `opencv-python`, `chess` (`python-chess`) y `pyserial`.
+- *(Opcional)* **Stockfish** instalado en el `PATH` del sistema para delegar la búsqueda de la IA vía UCI.
 
 ```sh
-cd "/Users/brunoaldanahernandez/Documents/Practica 1/Proyecto"
+# 1. Clonar el repositorio
+git clone https://github.com/Bruno314159/scorbot-ajedrez-vision.git
+cd scorbot-ajedrez-vision
+
+# 2. Crear y preparar el entorno virtual
 python3 -m venv .venv
+./.venv/bin/python -m pip install --upgrade pip
 ./.venv/bin/python -m pip install -r requirements.txt
-./.venv/bin/python CamTab.py --camara 0
 ```
 
-Para volver a ejecutar después de instalar, basta con el comando `cd` anterior y `./.venv/bin/python CamTab.py --camara 0`. No necesitas activar el entorno: estos comandos usan directamente el Python de `Proyecto/.venv`. Mantén las comillas en las rutas con espacios.
+> **Nota:** Se requiere `opencv-python` (no la variante `headless`) para mostrar las ventanas de calibración y el panel interactivo en vivo. En macOS, concede permiso de cámara a la terminal o editor desde donde ejecutes Python.
 
-Si aparece `can't open file .../Practica 1/CamTab.py` o no encuentra `requirements.txt`, la terminal está en la carpeta incorrecta. En VS Code, selecciona **Python: Select Interpreter** y elige `Proyecto/.venv/bin/python` para que el editor use el mismo entorno.
+---
 
-Sin `--camara`, intenta los índices 1, 2 y 0. También acepta una URL de cámara IP que OpenCV pueda abrir. En macOS, permite el acceso a la cámara a la aplicación desde la que ejecutas Python. Utiliza `opencv-python`, no la variante `headless`, porque el programa muestra ventanas.
+## 🚀 Guía de uso
 
-1. Muestra el tablero inicial completo en la imagen, con blancas abajo y **a8 arriba a la izquierda**. Se usa todo el encuadre del iPhone/webcam: ya no hay que encajarlo en un cuadro verde pequeño. La orientación no se determina automáticamente. Las ventanas se reducen para caber en pantalla; el procesamiento conserva la resolución original.
-2. Selecciona **3** para calibrar. Pulsa **C** para detectar automáticamente o **M** para marcar las cuatro esquinas. Si la detección automática falla, se abre la selección manual. También se solicita calibración al intentar analizar sin plantillas.
-3. En la selección manual, la imagen queda congelada. Haz clic en las **cuatro esquinas exteriores del área de 64 casillas**, excluyendo márgenes y letras. Revisa que las líneas verdes coincidan con las divisiones del tablero y pulsa **Enter**. **R** reinicia, clic derecho deshace un punto y **Q/Esc** cancela. Mantén visibles las cuatro esquinas; el software no puede recuperar partes fuera del encuadre.
-4. Selecciona **1** para seguir una partida desde la posición inicial o **2** para analizar una sola foto. El modo en vivo reúne cámara, tablero, estado e historial en **una ventana con botones**. Pulsa **Marcar tablero** para elegir las esquinas o **Buscar auto** para intentar localizarlas. Ambos modos fijan el encuadre: **no muevas el iPhone ni el tablero después**; si los mueves, vuelve a marcar. Una vez que indique **Partida lista**, haz una jugada, retira la mano y espera su confirmación antes de hacer la siguiente.
-5. Recalibra si cambias el diseño de las piezas, la orientación o la iluminación. Cancelar una recalibración conserva las plantillas anteriores.
+### 1. Modo simulación (Persona vs IA sin hardware Scorbot)
+Imprime las secuencias ACL generadas en consola sin requerir conexión serial con el robot:
 
-En vivo puedes pulsar los botones o sus teclas: **M** marca el tablero, **A** busca automáticamente, **P** pausa/continúa el registro (el video sigue), **N** borra el historial para una nueva partida, **C** imprime la posición y **Q/Esc** vuelve al menú. Se aceptan mayúsculas y minúsculas. Nueva partida requiere volver a colocar las piezas en posición inicial; no recalibra las plantillas. Volver al menú conserva la partida y la calibración en memoria; al entrar otra vez en vivo vuelve a marcar el encuadre. Nueva partida, recalibrar o cerrar el programa reinicia el historial. No se guarda en disco. En una captura analizada también puedes usar Enter o espacio para volver.
+```sh
+./.venv/bin/python CamTab.py --color blancas --simulacion
+```
 
-El registro exige una única jugada legal compatible con la imagen, observada al menos tres veces durante 0.6 segundos. Lleva turnos e historial, y contempla capturas, enroque, promoción y captura al paso mediante [python-chess](https://python-chess.readthedocs.io/en/latest/core.html). Tolera hasta dos piezas `?` en casillas ocupadas sin cambios, pero no inventa la identidad de la pieza movida. Levantar una pieza, pasar una mano o perder reconocimiento normalmente deja la jugada pendiente. No hagas dos jugadas sin esperar confirmación: no reconstruye movimientos omitidos. Si no confirma, revisa las etiquetas, devuelve la posición al último estado confirmado y repite la jugada. Pausar conserva ese estado, pero no registra lo ocurrido durante la pausa.
+También puedes elegir jugar con negras o ajustar la profundidad del motor integrado:
 
-El video y los controles se actualizan mientras un hilo aparte analiza la imagen; hay como máximo un análisis pendiente, para evitar una cola de fotogramas atrasados. Se intenta analizar hasta 10 veces por segundo; la velocidad real depende del equipo y de la cámara. La detección automática se usa para localizar y fijar las esquinas, no para seguir una cámara en movimiento. La selección manual sigue siendo la alternativa cuando no encuentra el tablero. Las piezas desconocidas se muestran como `?`, sin adjudicarles arbitrariamente una identidad. La correlación 0.65 no representa una probabilidad de acierto.
+```sh
+./.venv/bin/python CamTab.py --color negras --simulacion --profundidad 3
+```
 
-En calibración, el umbral de casilla ocupada se estima con la mediana de densidad de las 32 casillas iniciales con piezas y las 32 vacías. Esto tolera algunas casillas vacías con etiquetas o textura y también aprende si las piezas impresas producen más o menos bordes que el fondo. Si la diferencia entre las medianas no alcanza aproximadamente 8 píxeles de borde por núcleo, la cámara no da una señal fiable: llena el encuadre con el tablero, enfoca, evita reflejos y verifica la posición inicial completa.
+### 2. Modo con cámara y Scorbot físico
+Primero (opcional, recomendado en macOS), selecciona y guarda el índice de tu cámara USB en `camara_config.json`:
 
-El reconocimiento conserva el enfoque por plantillas: funciona con el mismo diseño y una vista semejante a la calibración. Está pensado principalmente para tableros impresos o mostrados en pantalla. Piezas físicas altas, sombras fuertes, manos, oclusión, desenfoque, reflejos o perspectiva extrema pueden impedir la detección. No deduce automáticamente la orientación. La legalidad y la estabilidad reducen errores visuales, pero no garantizan que una lectura falsa nunca coincida con una jugada legal. Las pruebas automatizadas usan imágenes sintéticas y controles simulados; falta validar la fluidez y precisión del nuevo panel con el iPhone real.
+```sh
+./.venv/bin/python CamTab.py --seleccionar-camara
+```
 
-Pruebas sin abrir cámara, desde esta carpeta:
+Luego inicia la partida conectando cámara y puerto USB-Serial del Scorbot:
+
+```sh
+./.venv/bin/python CamTab.py --camara 0 --color blancas --scorbot --puerto /dev/cu.usbserial-XXXX
+```
+
+> Si omites `--puerto`, el programa detectará automáticamente los adaptadores USB-Serial conectados. Si omites `--camara`, utilizará la cámara guardada en `camara_config.json`.
+
+**Menú interactivo principal de `CamTab.py`:**
+1. **Jugar Persona vs IA en vivo** (cámara continua con atajos: `M` marcar tablero, `A` búsqueda automática, `P` pausar/reanudar, `N` nueva partida, `C` imprimir posición, `Q`/`Esc` volver al menú).
+2. **Jugar Persona vs IA por turnos** (captura bajo demanda).
+3. **Aprender piezas** (calibración de plantillas desde la posición inicial).
+4. **Analizar una foto** (modo depuración).
+5. **Cambiar configuración** (bando, Scorbot o simulación).
+
+**Calibración geométrica independiente del tablero (`deteccion_tablero.py`):**
+
+```sh
+./.venv/bin/python deteccion_tablero.py --calibrar
+```
+
+### 3. GUI de depuración serial (Tkinter)
+Abre la interfaz gráfica independiente para probar comandos ACL directos (`CON`, `COFF`, `MOVE 0`, `OPEN`, `CLOSE`, `ABORT`, etc.) y registrar respuestas del controlador:
+
+```sh
+./.venv/bin/python comunicacion_serial.py
+```
+
+### 4. Control fino por encoders / coordenadas cartesianas (CLI)
+Permite mover articulaciones lentamente por pulsos de encoder (`lento <eje 1-5> <pulsos>`) o en coordenadas cartesianas (`cart <x|y|z|p|r> <valor>`):
+
+```sh
+./.venv/bin/python control_encoder.py
+```
+
+### 5. Suite de pruebas unitarias
+Ejecuta todas las pruebas automatizadas sin necesidad de cámara ni brazo robótico conectado:
 
 ```sh
 ./.venv/bin/python -m unittest discover -s . -p 'test_*.py' -v
 ```
 
-Los recortes espaciales se centralizan en `recorte_seguro`. Los comentarios documentan los cambios numéricos y sus compromisos; no hay un umbral universalmente superior para todas las cámaras. La perspectiva se corrige mediante las cuatro esquinas, siguiendo la [transformación de perspectiva de OpenCV](https://docs.opencv.org/4.x/da/d6e/tutorial_py_geometric_transformations.html). Las plantillas se buscan en una ventana mayor para tolerar traslación, de acuerdo con el [funcionamiento de matchTemplate](https://docs.opencv.org/4.x/d4/dc6/tutorial_py_template_matching.html).
+---
+
+## 👨‍💻 Autores y créditos
+
+- **Bruno Aldana Hernández** — Laboratorio CIMUBB / Universidad del Bío-Bío.
+
+## 📄 Licencia
+
+Este proyecto se distribuye bajo la licencia **MIT**. Consulta el archivo [LICENSE](./LICENSE) para más detalles.
