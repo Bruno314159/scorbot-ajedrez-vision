@@ -28,19 +28,25 @@ import numpy as np
 from CamTab import (
     DeteccionError,
     LADO_TABLERO,
+    ROTACIONES_VALIDAS,
     _leer_frame_con_timeout,
     a_gris,
     abrir_camara,
-    seleccionar_camara_interactiva,
     ajustar_vista,
     cerrar_ventanas,
     dibujar_cuadricula,
+    guardar_rotacion_camara,
+    leer_rotacion_camara,
     limites_casilla,
+    normalizar_rotacion,
     obtener_esquinas_tablero,
     ordenar_esquinas,
     punto_desde_vista,
     rectificar_tablero,
+    rotar_frame,
+    seleccionar_camara_interactiva,
     seleccionar_esquinas,
+    siguiente_rotacion,
     validar_imagen,
     ventana_cerrada,
 )
@@ -177,17 +183,38 @@ class DetectorTablero:
         archivo_calibracion: Path = ARCHIVO_CALIBRACION_DEFAULT,
         lado_tablero: int = LADO_TABLERO,
         blancas_abajo: bool = True,
+        rotacion: Optional[int] = None,
     ):
         self.fuente_camara = fuente_camara
         self.archivo_calibracion = Path(archivo_calibracion)
         self.lado_tablero = int(lado_tablero)
         self.blancas_abajo = bool(blancas_abajo)
+        self.rotacion = (
+            leer_rotacion_camara() if rotacion is None else normalizar_rotacion(rotacion)
+        )
 
         self.cap: Optional[cv2.VideoCapture] = None
         self.esquinas: Optional[np.ndarray] = None
         self.matriz_perspectiva: Optional[np.ndarray] = None
         self.matriz_inversa: Optional[np.ndarray] = None
         self.resolucion_calibrada: Optional[Tuple[int, int]] = None
+
+    def establecer_rotacion(self, grados: int, guardar: bool = True) -> int:
+        """Actualiza la rotación de la cámara, invalida esquinas previas y persiste en JSON."""
+        nueva = normalizar_rotacion(grados)
+        if nueva != self.rotacion:
+            self.esquinas = None
+            self.matriz_perspectiva = None
+            self.matriz_inversa = None
+            self.resolucion_calibrada = None
+        self.rotacion = nueva
+        if guardar:
+            guardar_rotacion_camara(nueva)
+        return self.rotacion
+
+    def rotar_siguiente(self, guardar: bool = True) -> int:
+        """Avanza la rotación +90° en sentido horario y actualiza camara_config.json."""
+        return self.establecer_rotacion(siguiente_rotacion(self.rotacion), guardar=guardar)
 
     # ------------------------------------------------------------------
     # 1. Gestión de cámara y captura (reutilizando CamTab.py)
@@ -212,7 +239,7 @@ class DetectorTablero:
         cerrar_ventanas()
 
     def capturar(self) -> np.ndarray:
-        """Captura y valida un fotograma actual desde la cámara usando lectura con timeout."""
+        """Captura, valida y aplica la rotación configurada al fotograma de la cámara."""
         cap = self.abrir()
         frame = _leer_frame_con_timeout(cap, timeout=2.0)
         if frame is None:
@@ -220,7 +247,8 @@ class DetectorTablero:
                 "Error de captura: la cámara está conectada pero no entregó imagen."
             )
         try:
-            return validar_imagen(frame)
+            validar_imagen(frame)
+            return rotar_frame(frame, self.rotacion)
         except DeteccionError as error:
             raise CamaraNoDisponibleError(f"Frame inválido recibido de la cámara: {error}") from error
 
@@ -521,9 +549,21 @@ class DetectorTablero:
                 print(f"[INFO] Detección automática no disponible ({error}). Pasando a selección manual...")
 
         if puntos is None:
-            seleccion = seleccionar_esquinas(imagen)
-            if seleccion is None:
+            res_sel = seleccionar_esquinas(
+                imagen,
+                blancas_abajo=self.blancas_abajo,
+                rotacion_inicial=self.rotacion,
+                devolver_rotacion=True,
+            )
+            if res_sel is None:
                 raise TableroNoDetectadoError("Calibración cancelada por el usuario.")
+            if isinstance(res_sel, tuple):
+                seleccion, imagen_rot, nueva_rot = res_sel
+                self.rotacion = nueva_rot
+                imagen = imagen_rot
+                alto, ancho = imagen.shape[:2]
+            else:
+                seleccion = res_sel
             puntos = self._actualizar_matrices(seleccion, (alto, ancho))
 
         if guardar:
@@ -705,6 +745,7 @@ def ejecutar_modo_interactivo(
     print("\nControles en la ventana de depuración:")
     print("  [C] : Detectar / recalibrar automáticamente")
     print("  [M] : Calibrar manualmente marcando las 4 esquinas")
+    print("  [R] : Rotar imagen de cámara +90° (guarda en camara_config.json)")
     print("  [G] : Guardar calibración actual en JSON")
     print("  [L] : Cargar calibración desde JSON")
     print("  [I] : Imprimir todas las coordenadas (a1-h8) en consola")
@@ -721,6 +762,7 @@ def ejecutar_modo_interactivo(
                 if frame is None:
                     raise DeteccionError(f"No se pudo leer la imagen: {ruta_imagen_fija}")
                 validar_imagen(frame)
+                frame = rotar_frame(frame, detector.rotacion)
             else:
                 frame = detector.capturar()
 
@@ -744,7 +786,9 @@ def ejecutar_modo_interactivo(
                 vista_orig, vista_rect = detector.dibujar_depuracion(
                     frame, casilla_resaltada=casilla_seleccionada
                 )
-                mensaje_estado = "Tablero detectado OK | C:Auto M:Manual G:Guardar I:Imprimir Q:Salir"
+                mensaje_estado = (
+                    f"Tablero OK (Rot:{detector.rotacion}) | C:Auto M:Manual R:Rotar G:Guardar Q:Salir"
+                )
                 if casilla_seleccionada:
                     info_sel = detector.obtener_casillas()[casilla_seleccionada]
                     mensaje_estado = (
@@ -754,7 +798,7 @@ def ejecutar_modo_interactivo(
                 cv2.imshow(titulo_rect, vista_rect)
             except DeteccionError as error:
                 vista_orig = frame.copy()
-                mensaje_estado = f"[!] {error}"
+                mensaje_estado = f"[!] Rot:{detector.rotacion} | {error}"
 
             # Mostrar alerta si la iluminación es deficiente
             if not diagnostico_luz["ok"]:
@@ -783,20 +827,25 @@ def ejecutar_modo_interactivo(
             cv2.imshow(titulo_orig, ultima_vista_orig)
 
             tecla = cv2.waitKey(30) & 0xFF
-            if tecla in (27, ord("q")) or ventana_cerrada(titulo_orig):
+            if tecla in (27, ord("q"), ord("Q")) or ventana_cerrada(titulo_orig):
                 break
-            if tecla == ord("c"):
+            if tecla in (ord("c"), ord("C")):
                 try:
                     detector.esquinas = None
                     detector.detectar(frame, verificar_iluminacion=True, usar_calibracion_previa=False)
-                    print("[OK] Tablero detectado automáticamente.")
+                    ruta_cal = detector.guardar_calibracion()
+                    print(f"[OK] Tablero detectado automáticamente y guardado en: {ruta_cal}")
                 except DeteccionError as error:
                     print(f"[!] Falló la detección automática: {error}")
-            elif tecla == ord("m"):
+            elif tecla in (ord("m"), ord("M")):
                 try:
                     detector.calibrar(frame, manual=True, guardar=True)
                 except DeteccionError as error:
                     print(f"[!] {error}")
+            elif tecla in (ord("r"), ord("R")):
+                nueva_rot = detector.rotar_siguiente(guardar=True)
+                casilla_seleccionada = None
+                print(f"[OK] Rotación cambiada a {nueva_rot}° y guardada en camara_config.json.")
             elif tecla == ord("g"):
                 try:
                     ruta = detector.guardar_calibracion()
@@ -856,7 +905,16 @@ def main() -> None:
         action="store_true",
         help="Escanea los índices 0-4, muestra cada cámara y guarda la elegida en camara_config.json.",
     )
+    parser.add_argument(
+        "--rotacion",
+        type=int,
+        choices=ROTACIONES_VALIDAS,
+        help="Rotación de cámara en grados (0, 90, 180, 270); se guarda en camara_config.json.",
+    )
     args = parser.parse_args()
+
+    if args.rotacion is not None:
+        guardar_rotacion_camara(args.rotacion)
 
     fuente = (
         int(args.camara)
@@ -876,6 +934,7 @@ def main() -> None:
         fuente_camara=fuente,
         archivo_calibracion=Path(args.archivo_calibracion),
         blancas_abajo=not args.negras_abajo,
+        rotacion=args.rotacion,
     )
 
     try:

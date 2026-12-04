@@ -279,3 +279,10 @@ class MotorAjedrez:
                 alfa = puntaje
 
         return mejor_jugada
+
+    def elegir_jugada_desde_fen(self, fen: str) -> Optional[chess.Move]:
+        """Construye un tablero desde un string FEN y devuelve la mejor jugada legal."""
+        tablero = chess.Board(fen.strip())
+        if not tablero.is_valid():
+            raise ValueError(f"FEN inválido para elegir jugada: {fen!r}")
+        return self.elegir_jugada(tablero)

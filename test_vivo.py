@@ -277,6 +277,167 @@ class PruebasVivo(unittest.TestCase):
         self.assertEqual(seg.tablero.turn, chess.WHITE)
         self.assertTrue(len(ctrl.historial_comandos) >= 6)
 
+    def test_en_vivo_tecla_r_rota_y_guarda_config(self):
+        frame = np.zeros((240, 320, 3), np.uint8)
+        cap = Mock()
+        cap.read.return_value = (True, frame)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(ct, 'abrir_camara', return_value=cap))
+            stack.enter_context(patch.object(ct, 'leer_rotacion_camara', return_value=0))
+            guardar_rot = stack.enter_context(patch.object(ct, 'guardar_rotacion_camara'))
+            a = stack.enter_context(patch.object(ct, 'AnalisisEnSegundoPlano')).return_value
+            a.recibir.return_value = None
+            for nombre in ('namedWindow', 'imshow', 'setMouseCallback'):
+                stack.enter_context(patch.object(ct.cv2, nombre))
+            stack.enter_context(patch.object(ct, 'ventana_cerrada', return_value=False))
+            stack.enter_context(patch.object(ct, 'cerrar_ventanas'))
+            stack.enter_context(patch.object(ct.cv2, 'waitKey', side_effect=[ord('r'), ord('q')]))
+            ct.analizar_en_vivo({})
+        guardar_rot.assert_called_once_with(90)
+        a.invalidar.assert_called()
+
+    def test_jugar_por_turnos_desde_fen_despejado(self):
+        import chess
+        from comunicacion_serial import ControladorScorbot
+        from motor_ajedrez import MotorAjedrez
+        from partida import POSICIONES_PREDEFINIDAS, matriz_posicion
+        from test_camtab import tablero_sintetico
+
+        fen = POSICIONES_PREDEFINIDAS['final']['fen']
+        b = chess.Board(fen)
+        m_ini = matriz_posicion(b, blancas_abajo=True)
+        img_ini, _ = tablero_sintetico(
+            {(f, c): m_ini[f][c] for f in range(8) for c in range(8) if m_ini[f][c]}
+        )
+        templates = ct.calibrar_tablero(img_ini, blancas_abajo=True, fen_inicial=fen)
+
+        b.push_uci('f3f5')
+        m_mov = matriz_posicion(b, blancas_abajo=True)
+        img_mov, _ = tablero_sintetico(
+            {(f, c): m_mov[f][c] for f in range(8) for c in range(8) if m_mov[f][c]}
+        )
+
+        ctrl = ControladorScorbot(simulacion=True, apertura_pinza=40)
+        motor = MotorAjedrez(profundidad=1, usar_stockfish=False)
+        with patch('builtins.input', side_effect=['', 'q']):
+            seg = ct.jugar_por_turnos(
+                templates,
+                color_humano=chess.WHITE,
+                motor=motor,
+                controlador_robot=ctrl,
+                captura_fn=lambda: img_mov,
+                fen_inicial=fen,
+            )
+
+        self.assertEqual(len(seg.historial), 2)
+        self.assertIn('f3 -> f5', seg.historial[0])
+        self.assertIn('JAW 40', ctrl.historial_comandos)
+
+    def test_analizar_en_vivo_carga_calibracion_json_y_guarda_al_marcar(self):
+        import tempfile
+        from pathlib import Path
+
+        frame = np.zeros((480, 640, 3), np.uint8)
+        cap = Mock()
+        cap.read.return_value = (True, frame)
+        pts_iniciales = np.float32([[50, 40], [590, 40], [590, 440], [50, 440]])
+        pts_nuevos = np.float32([[60, 50], [580, 50], [580, 430], [60, 430]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ruta_cal = Path(tmp) / 'calibracion_tablero.json'
+            ct.guardar_calibracion_tablero(pts_iniciales, forma_imagen=(480, 640), ruta=ruta_cal)
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(ct, 'abrir_camara', return_value=cap))
+                a = stack.enter_context(patch.object(ct, 'AnalisisEnSegundoPlano')).return_value
+                a.recibir.return_value = None
+                for nombre in ('namedWindow', 'imshow', 'setMouseCallback'):
+                    stack.enter_context(patch.object(ct.cv2, nombre))
+                stack.enter_context(patch.object(ct, 'ventana_cerrada', return_value=False))
+                stack.enter_context(patch.object(ct, 'cerrar_ventanas'))
+                stack.enter_context(
+                    patch.object(ct, 'seleccionar_esquinas', return_value=(pts_nuevos, frame, 0))
+                )
+                panel = stack.enter_context(patch.object(ct, 'componer_panel', wraps=ct.componer_panel))
+                stack.enter_context(patch.object(ct.cv2, 'waitKey', side_effect=[ord('m'), ord('q')]))
+                ct.analizar_en_vivo({}, archivo_calibracion=ruta_cal)
+
+            self.assertEqual(panel.call_args_list[0].kwargs.get('modo') or panel.call_args_list[0].args[5], 'Calibrado JSON')
+            pts_guardados, _ = ct.cargar_calibracion_tablero(ruta_cal)
+            np.testing.assert_allclose(pts_guardados, ct.ordenar_esquinas(pts_nuevos), atol=1e-4)
+
+    def test_hud_en_vivo_movimiento_progreso_y_beep(self):
+        import chess
+        from comunicacion_serial import ControladorScorbot
+        from motor_ajedrez import MotorAjedrez
+
+        # 1) Verificar renderizado HUD en los distintos estados
+        imagen = np.zeros((480, 640, 3), np.uint8)
+        ctrl = ControladorScorbot(simulacion=True, mostrar_serial=False)
+        motor = MotorAjedrez(profundidad=1, usar_stockfish=False)
+        s = SeguimientoPartida(color_humano=chess.WHITE, motor=motor, controlador_robot=ctrl)
+        s.iniciada = True
+        for mov_det, prog, cand, pens in (
+            (False, 0.0, None, False),
+            (True, 0.0, None, False),
+            (False, 0.65, 'e2e4', False),
+            (False, 0.0, None, True),
+        ):
+            panel = ct.componer_panel(
+                imagen,
+                None,
+                s,
+                'Estado prueba',
+                movimiento_detectado=mov_det,
+                progreso_confirmacion=prog,
+                candidato_confirmacion=cand,
+                pensando_ia=pens,
+            )
+            self.assertEqual(panel.shape, (800, 1200, 3))
+
+        # 2) Movimiento brusco entre frames pausa análisis; tecla 'u' ejecuta jugada + IA + beep
+        frame_base = np.full((240, 320, 3), 40, np.uint8)
+        frame_mano = frame_base.copy()
+        frame_mano[20:200, 40:260] = 240
+        cap = Mock()
+        cap.read.side_effect = [
+            (True, frame_base),
+            (True, frame_mano),
+            (True, frame_mano),
+            (True, frame_mano),
+        ]
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(ct, 'abrir_camara', return_value=cap))
+            stack.enter_context(patch.object(ct, 'cargar_calibracion_tablero', return_value=None))
+            stack.enter_context(patch.object(ct, 'leer_rotacion_camara', return_value=0))
+            beep = stack.enter_context(patch.object(ct, 'emitir_beep'))
+            a = stack.enter_context(patch.object(ct, 'AnalisisEnSegundoPlano')).return_value
+            a.recibir.return_value = None
+            for nombre in ('namedWindow', 'imshow', 'setMouseCallback'):
+                stack.enter_context(patch.object(ct.cv2, nombre))
+            stack.enter_context(patch.object(ct, 'ventana_cerrada', return_value=False))
+            stack.enter_context(patch.object(ct, 'cerrar_ventanas'))
+            stack.enter_context(patch('builtins.input', return_value='e4'))
+            stack.enter_context(patch.object(ct.cv2, 'waitKey', side_effect=[-1, ord('u'), -1, ord('q')]))
+            stack.enter_context(patch.object(ct.time, 'monotonic', side_effect=[0.0, 0.1, 0.2, 0.3, 0.4]))
+            panel_spy = stack.enter_context(patch.object(ct, 'componer_panel', wraps=ct.componer_panel))
+            templates = ct.Plantillas(0.05)
+            ct.analizar_en_vivo(
+                templates,
+                color_humano=chess.WHITE,
+                motor=motor,
+                controlador_robot=ctrl,
+            )
+
+        # Frame 0 envía, Frame 1 detecta movimiento -> no envía y marca movimiento_detectado=True
+        a.enviar.assert_called_once()
+        self.assertTrue(any(call.kwargs.get('movimiento_detectado') for call in panel_spy.call_args_list))
+        self.assertTrue(any(call.kwargs.get('pensando_ia') for call in panel_spy.call_args_list))
+        self.assertEqual(beep.call_count, 2)
+        self.assertEqual(templates.partida_actual.ultima_jugada_humano_corta, 'e2->e4')
+        self.assertIsNotNone(templates.partida_actual.ultima_jugada_ia_corta)
+
 
 if __name__ == '__main__':
     unittest.main()

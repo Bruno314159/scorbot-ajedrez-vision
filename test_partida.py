@@ -331,6 +331,278 @@ class PruebasPersonaVsIA(unittest.TestCase):
         texto = formatear_tablero(tablero_jaque, blancas_abajo=True, color_humano=chess.WHITE)
         self.assertIn('JAQUE', texto)
 
+    def test_posiciones_predefinidas_y_validar_fen(self):
+        from partida import POSICIONES_PREDEFINIDAS, validar_fen
+
+        for clave, info in POSICIONES_PREDEFINIDAS.items():
+            tablero = validar_fen(info['fen'])
+            self.assertTrue(tablero.is_valid(), clave)
+            self.assertFalse(tablero.is_game_over(), clave)
+            # Confirmar que las piezas están separadas (>= 2 casillas de distancia)
+            casillas = list(tablero.piece_map().keys())
+            for i in range(len(casillas)):
+                for j in range(i + 1, len(casillas)):
+                    dist = max(
+                        abs(chess.square_file(casillas[i]) - chess.square_file(casillas[j])),
+                        abs(chess.square_rank(casillas[i]) - chess.square_rank(casillas[j])),
+                    )
+                    self.assertGreaterEqual(dist, 2, (clave, casillas[i], casillas[j]))
+            self.assertEqual(validar_fen(clave).fen(), tablero.fen())
+
+        for invalido in ('', 'fen malo', '8/8/8/8/8/8/8/8 w - - 0 1', '7k/5Q2/6K1/8/8/8/8/8 b - - 0 1'):
+            with self.assertRaises(ValueError):
+                validar_fen(invalido)
+
+    def test_seguimiento_partida_desde_fen_personalizado(self):
+        from comunicacion_serial import ControladorScorbot
+        from motor_ajedrez import MotorAjedrez
+        from partida import POSICIONES_PREDEFINIDAS
+
+        fen = POSICIONES_PREDEFINIDAS['despejado']['fen']
+        motor = MotorAjedrez(profundidad=1, usar_stockfish=False)
+        ctrl = ControladorScorbot(simulacion=True)
+        s = SeguimientoPartida(
+            color_humano=chess.WHITE,
+            motor=motor,
+            controlador_robot=ctrl,
+            fen_inicial=fen,
+        )
+        m_ini = matriz_posicion(chess.Board(fen), blancas_abajo=True)
+        for t in (0.0, 0.3, 0.7):
+            s.observar_y_responder(m_ini, t)
+        self.assertTrue(s.iniciada)
+        self.assertTrue(s.es_turno_humano)
+
+        b = chess.Board(fen)
+        b.push_uci('d4e5')
+        m_mov = matriz_posicion(b, blancas_abajo=True)
+        resp_ia = None
+        for idx, t in enumerate((2.0, 2.3, 2.7)):
+            jugada_h, resp = s.observar_y_responder(m_mov, t)
+            if idx == 2:
+                self.assertIn('d4 -> e5', jugada_h)
+                resp_ia = resp
+        self.assertIsNotNone(resp_ia)
+        self.assertEqual(len(s.historial), 2)
+
+    def test_deducir_jugada_por_diferencia(self):
+        import numpy as np
+        from partida import POSICIONES_PREDEFINIDAS
+
+        fen = POSICIONES_PREDEFINIDAS['final']['fen']
+        s = SeguimientoPartida(fen_inicial=fen)
+
+        # Movimiento Rf3 -> f5 con destino marcado como '?' (cambio de color de casilla)
+        b = chess.Board(fen)
+        b.push_uci('f3f5')
+        m_dest_incierto = [list(f) for f in matriz_posicion(b, blancas_abajo=True)]
+        m_dest_incierto[3][5] = '?'
+        diff = np.zeros((8, 8), dtype=np.float32)
+        diff[5, 5] = 45.0  # f3
+        diff[3, 5] = 48.0  # f5
+        res, mov, _ = s.deducir_jugada_por_diferencia(m_dest_incierto, puntajes_diff=diff)
+        self.assertEqual(res, 'jugada')
+        self.assertEqual(mov.uci(), 'f3f5')
+
+        # Rechaza pieza levantada sin destino
+        m_levantada = [list(f) for f in matriz_posicion(chess.Board(fen), blancas_abajo=True)]
+        m_levantada[5][5] = ''
+        diff_solo_uno = np.zeros((8, 8), dtype=np.float32)
+        diff_solo_uno[5, 5] = 40.0
+        res_lev, _, _ = s.deducir_jugada_por_diferencia(m_levantada, puntajes_diff=diff_solo_uno)
+        self.assertEqual(res_lev, 'ilegal')
+
+        # Enroque detectado por las 4 casillas afectadas
+        s_enr = SeguimientoPartida(fen_inicial='r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1')
+        b_enr = chess.Board('r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1')
+        b_enr.push_uci('e1g1')
+        m_enr = matriz_posicion(b_enr, blancas_abajo=True)
+        diff_enr = np.zeros((8, 8), dtype=np.float32)
+        for f, c in ((7, 4), (7, 6), (7, 7), (7, 5)):
+            diff_enr[f, c] = 50.0
+        res_enr, mov_enr, _ = s_enr.deducir_jugada_por_diferencia(m_enr, puntajes_diff=diff_enr)
+        self.assertEqual(res_enr, 'jugada')
+        self.assertEqual(mov_enr.uci(), 'e1g1')
+
+    def test_motor_elegir_jugada_desde_fen(self):
+        from motor_ajedrez import MotorAjedrez
+
+        motor = MotorAjedrez(profundidad=2, usar_stockfish=False)
+        jugada = motor.elegir_jugada_desde_fen('6k1/5ppp/8/8/8/8/5PPP/4Q1K1 w - - 0 1')
+        self.assertIsNotNone(jugada)
+        self.assertEqual(jugada.uci(), 'e1e8')
+        with self.assertRaises(ValueError):
+            motor.elegir_jugada_desde_fen('fen invalido')
+
+    def test_apertura_parcial_pinza_config_y_acl(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        from comunicacion_serial import (
+            ControladorScorbot,
+            generar_secuencia_movimiento,
+            guardar_config_pinza,
+            leer_config_pinza,
+            resolver_comando_apertura,
+        )
+
+        self.assertEqual(resolver_comando_apertura(None), 'OPEN')
+        self.assertEqual(resolver_comando_apertura(100), 'OPEN')
+        self.assertEqual(resolver_comando_apertura(40), 'JAW 40')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ruta = Path(tmp) / 'camara_config.json'
+            ruta.write_text('{"indice_webcam": 1, "rotacion": 90}', encoding='utf-8')
+            guardar_config_pinza(35, ruta=ruta)
+            ap, cmd = leer_config_pinza(ruta=ruta)
+            self.assertEqual(ap, 35)
+            self.assertEqual(cmd, 'JAW {apertura}')
+
+        sec = generar_secuencia_movimiento(
+            chess.Board(), chess.Move.from_uci('e2e4'), apertura_pinza=35
+        )
+        self.assertEqual(sec, ['JAW 35', 'MOVE E2', 'CLOSE', 'MOVE E4', 'JAW 35', 'MOVE 0'])
+
+        mock_ser = Mock()
+        mock_ser.is_open = True
+        mock_ser.in_waiting = 0
+        ctrl = ControladorScorbot(
+            simulacion=False,
+            puerto='/dev/cu.usbserial-test',
+            espera_entre_comandos=0,
+            apertura_pinza=40,
+        )
+        ctrl.ser = mock_ser
+        with patch('comunicacion_serial.time.sleep'):
+            ctrl.conectar()
+            ctrl.ejecutar_movimiento(chess.Board(), chess.Move.from_uci('e2e4'))
+            ctrl.desconectar()
+
+        enviados = [llamada.args[0] for llamada in mock_ser.write.call_args_list]
+        self.assertIn(b'JAW 40\r', enviados)
+        self.assertNotIn(b'OPEN\r', enviados)
+        for carga in enviados:
+            self.assertTrue(carga.endswith(b'\r'))
+            self.assertFalse(carga.endswith(b'\r\n'))
+
+    def test_leer_respuestas_prompt_y_timeout_con(self):
+        import time
+        from unittest.mock import Mock, patch
+        from comunicacion_serial import ControladorScorbot, leer_respuestas
+
+        # Caso 1: el Scorbot responde 'CON' y luego '>.', debe terminar de inmediato
+        mock_ser = Mock()
+        chunks = [b'CON\r\n>.']
+
+        def fake_read(n):
+            return chunks.pop(0) if chunks else b'>.'
+
+        mock_ser.in_waiting = 7
+        mock_ser.read.side_effect = fake_read
+        t0 = time.monotonic()
+        resp = leer_respuestas(mock_ser, timeout_seg=2.0, timeout_total=3.0)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertIn('CON', resp)
+        self.assertIn('>.', resp)
+
+        # Caso 2: stream continuo de '>.' en in_waiting no debe entrar en bucle infinito
+        mock_loop = Mock()
+        mock_loop.in_waiting = 2
+        mock_loop.read.return_value = b'>.'
+        resp_loop = leer_respuestas(mock_loop, timeout_seg=2.0, timeout_total=3.0)
+        self.assertEqual(resp_loop, '>.')
+        self.assertEqual(mock_loop.read.call_count, 1)
+
+        # Caso 3: prompt '>' simple sin salto de línea
+        mock_gt = Mock()
+        mock_gt.in_waiting = 1
+        mock_gt.read.return_value = b'>'
+        self.assertEqual(leer_respuestas(mock_gt, timeout_seg=1.0), '>')
+
+        # Caso 4: ControladorScorbot.conectar() envía CON con timeout_total=3.0
+        mock_hw = Mock()
+        mock_hw.is_open = True
+        mock_hw.in_waiting = 11
+        mock_hw.read.return_value = b'Motors ON\r\n>.'
+        ctrl = ControladorScorbot(simulacion=False, puerto='/dev/cu.usbserial-test')
+        ctrl.ser = mock_hw
+        with patch('comunicacion_serial.time.sleep'), patch.object(
+            ctrl, 'enviar_comando', wraps=ctrl.enviar_comando
+        ) as spy_env:
+            self.assertTrue(ctrl.conectar())
+            spy_env.assert_called_once_with('CON', timeout_resp=3.0, timeout_total=3.0)
+
+    def test_progreso_confirmacion_y_tiempo_personalizado(self):
+        from comunicacion_serial import ControladorScorbot
+        from motor_ajedrez import MotorAjedrez
+
+        motor = MotorAjedrez(profundidad=1, usar_stockfish=False)
+        ctrl = ControladorScorbot(simulacion=True, mostrar_serial=False)
+        s = SeguimientoPartida(
+            color_humano=chess.WHITE,
+            motor=motor,
+            controlador_robot=ctrl,
+            tiempo_confirmacion=1.5,
+        )
+        inicio = matriz_posicion(chess.Board(), blancas_abajo=True)
+        self.assertIsNone(s.observar(inicio, 0.0))
+        self.assertIsNone(s.observar(inicio, 0.75))
+        prog, cand = s.progreso_confirmacion(0.75)
+        self.assertEqual(cand, 'inicio')
+        self.assertAlmostEqual(prog, 0.5, places=2)
+        self.assertFalse(s.iniciada)
+
+        s.observar(inicio, 1.6)
+        self.assertTrue(s.iniciada)
+
+        b = chess.Board()
+        b.push_uci('e2e4')
+        m_e4 = matriz_posicion(b, blancas_abajo=True)
+        self.assertIsNone(s.observar(m_e4, 2.0))
+        self.assertIsNone(s.observar(m_e4, 2.8))
+        prog_jug, cand_jug = s.progreso_confirmacion(2.8)
+        self.assertEqual(cand_jug, 'e2e4')
+        self.assertGreater(prog_jug, 0.4)
+        self.assertLess(prog_jug, 0.9)
+
+        jugada_h, resp_ia = s.observar_y_responder(m_e4, 3.6)
+        self.assertIn('e2 -> e4', jugada_h)
+        self.assertIsNotNone(resp_ia)
+        self.assertEqual(s.ultima_jugada_humano_corta, 'e2->e4')
+        self.assertIsNotNone(s.ultima_jugada_ia_corta)
+
+    def test_modo_silencioso_serial_oculta_logs_robot(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import Mock, patch
+        from comunicacion_serial import ControladorScorbot, leer_respuestas
+
+        mock_ser = Mock()
+        mock_ser.is_open = True
+        mock_ser.in_waiting = 11
+        mock_ser.read.return_value = b'Motors ON\r\n>.'
+
+        buf_sil = io.StringIO()
+        with redirect_stdout(buf_sil):
+            resp = leer_respuestas(mock_ser, timeout_seg=1.0, mostrar_serial=False)
+        self.assertIn('Motors ON', resp)
+        self.assertNotIn('<- [Robot]:', buf_sil.getvalue())
+
+        ctrl = ControladorScorbot(
+            simulacion=False,
+            puerto='/dev/cu.usbserial-test',
+            espera_entre_comandos=0,
+            mostrar_serial=False,
+        )
+        ctrl.ser = mock_ser
+        buf_ctrl = io.StringIO()
+        with patch('comunicacion_serial.time.sleep'), redirect_stdout(buf_ctrl):
+            ctrl.conectar()
+            ctrl.ejecutar_movimiento(chess.Board(), chess.Move.from_uci('e2e4'))
+        salida = buf_ctrl.getvalue()
+        self.assertNotIn('<- [Robot]:', salida)
+        self.assertIn('[Robot] Ejecutando e4', salida)
+
 
 if __name__ == '__main__':
     unittest.main()

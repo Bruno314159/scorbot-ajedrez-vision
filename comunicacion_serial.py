@@ -7,15 +7,20 @@ Puede usarse de dos formas:
    gráfica de depuración manual.
 """
 
+import json
+from pathlib import Path
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 from tkinter.filedialog import asksaveasfilename
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import chess
 import serial
 import serial.tools.list_ports
+
+ARCHIVO_CAMARA_CONFIG = Path(__file__).resolve().parent / "camara_config.json"
+PLANTILLA_APERTURA_DEFAULT = "JAW {apertura}"
 
 
 # ==============================================================================
@@ -39,19 +44,81 @@ def obtener_puertos() -> List[str]:
     return dispositivos
 
 
-def leer_respuestas(ser: serial.Serial, timeout_seg: float = 0.5) -> str:
-    """Lee el búfer serie de forma no bloqueante sin congelar la aplicación."""
-    lineas = []
-    t_inicio = time.time()
-    while (time.time() - t_inicio) < timeout_seg:
-        if ser.in_waiting > 0:
-            raw = ser.readline().decode("utf-8", errors="ignore").strip()
-            if raw:
-                lineas.append(raw)
-                print(f"<- [Robot]: {raw}")
-            t_inicio = time.time()
+def _es_prompt_acl(texto: str) -> bool:
+    """Detecta si el texto recibido finaliza con el prompt ACL ('>' o '>.')."""
+    limpio = texto.strip()
+    if not limpio:
+        return False
+    lineas = [ln.strip() for ln in limpio.splitlines() if ln.strip()]
+    if not lineas:
+        return False
+    ultima = lineas[-1]
+    return ultima in (">", ">.") or ultima.endswith(">.") or ultima.endswith(">")
+
+
+def leer_respuestas(
+    ser: serial.Serial,
+    timeout_seg: float = 0.5,
+    timeout_total: Optional[float] = None,
+    mostrar_serial: bool = True,
+) -> str:
+    """Lee el búfer serie de forma no bloqueante, deteniéndose al detectar '>' o '>.'."""
+    lineas: List[str] = []
+    buffer_parcial = ""
+    t_absoluto = time.monotonic()
+    t_silencio = t_absoluto
+    limite_total = (
+        float(timeout_total)
+        if timeout_total is not None
+        else max(float(timeout_seg), 3.0)
+    )
+
+    while (
+        (time.monotonic() - t_absoluto) < limite_total
+        and (time.monotonic() - t_silencio) < timeout_seg
+    ):
+        pendientes = ser.in_waiting
+        if pendientes > 0:
+            raw_bytes = ser.read(pendientes)
+            if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+                raw_bytes = ser.readline()
+            if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+                texto_chunk = (
+                    bytes(raw_bytes)
+                    .decode("utf-8", errors="ignore")
+                    .replace("\r\n", "\n")
+                    .replace("\r", "\n")
+                )
+                buffer_parcial += texto_chunk
+                prompt_detectado = False
+                if "\n" in buffer_parcial:
+                    partes = buffer_parcial.split("\n")
+                    buffer_parcial = partes[-1]
+                    for ln in partes[:-1]:
+                        limpia = ln.strip()
+                        if limpia:
+                            lineas.append(limpia)
+                            if mostrar_serial:
+                                print(f"<- [Robot]: {limpia}")
+                            if _es_prompt_acl(limpia):
+                                prompt_detectado = True
+                if prompt_detectado or _es_prompt_acl(buffer_parcial):
+                    cola = buffer_parcial.strip()
+                    if cola:
+                        lineas.append(cola)
+                        if mostrar_serial:
+                            print(f"<- [Robot]: {cola}")
+                        buffer_parcial = ""
+                    break
+            t_silencio = time.monotonic()
         else:
             time.sleep(0.02)
+
+    cola = buffer_parcial.strip()
+    if cola:
+        lineas.append(cola)
+        if mostrar_serial:
+            print(f"<- [Robot]: {cola}")
     return "\n".join(lineas)
 
 
@@ -61,6 +128,8 @@ def enviar_instruccion(
     pausa_char: float = 0.0,
     espera_post: float = 0.15,
     timeout_resp: float = 0.5,
+    timeout_total: Optional[float] = None,
+    mostrar_serial: bool = True,
 ) -> str:
     """Envía un comando ACL terminado estrictamente en retorno de carro (`\\r`).
 
@@ -84,7 +153,90 @@ def enviar_instruccion(
 
     if espera_post > 0:
         time.sleep(espera_post)
-    return leer_respuestas(ser, timeout_seg=timeout_resp)
+    return leer_respuestas(
+        ser,
+        timeout_seg=timeout_resp,
+        timeout_total=timeout_total,
+        mostrar_serial=mostrar_serial,
+    )
+
+
+def leer_config_pinza(ruta: Path = ARCHIVO_CAMARA_CONFIG) -> Tuple[Optional[int], str]:
+    """Lee apertura parcial de pinza y plantilla ACL desde camara_config.json."""
+    try:
+        datos = json.loads(Path(ruta).read_text(encoding="utf-8"))
+        if not isinstance(datos, dict):
+            return None, PLANTILLA_APERTURA_DEFAULT
+    except (OSError, ValueError, TypeError):
+        return None, PLANTILLA_APERTURA_DEFAULT
+
+    raw_ap = datos.get("apertura_pinza")
+    apertura = (
+        raw_ap
+        if isinstance(raw_ap, int) and not isinstance(raw_ap, bool) and 1 <= raw_ap <= 100
+        else None
+    )
+    raw_cmd = datos.get("comando_apertura_pinza")
+    comando = raw_cmd.strip() if isinstance(raw_cmd, str) and raw_cmd.strip() else PLANTILLA_APERTURA_DEFAULT
+    return apertura, comando
+
+
+def guardar_config_pinza(
+    apertura_pinza: Optional[int],
+    comando_apertura: Optional[str] = None,
+    ruta: Path = ARCHIVO_CAMARA_CONFIG,
+) -> dict:
+    """Guarda `apertura_pinza` (1..100 o None) preservando el resto de camara_config.json."""
+    if apertura_pinza is not None:
+        if (
+            not isinstance(apertura_pinza, int)
+            or isinstance(apertura_pinza, bool)
+            or not (1 <= apertura_pinza <= 100)
+        ):
+            raise ValueError("La apertura de pinza debe ser un entero entre 1 y 100, o None.")
+
+    destino = Path(ruta)
+    try:
+        datos = json.loads(destino.read_text(encoding="utf-8"))
+        if not isinstance(datos, dict):
+            datos = {}
+    except (OSError, ValueError, TypeError):
+        datos = {}
+
+    datos["apertura_pinza"] = apertura_pinza
+    if comando_apertura is not None:
+        datos["comando_apertura_pinza"] = str(comando_apertura).strip() or PLANTILLA_APERTURA_DEFAULT
+
+    destino.write_text(json.dumps(datos, indent=2, ensure_ascii=False), encoding="utf-8")
+    return datos
+
+
+def resolver_comando_apertura(
+    apertura_pinza: Optional[int] = None,
+    comando_apertura: Optional[str] = None,
+) -> str:
+    """Devuelve el comando ACL en mayúsculas para abrir la pinza (total o parcial)."""
+    if apertura_pinza is not None:
+        if (
+            not isinstance(apertura_pinza, int)
+            or isinstance(apertura_pinza, bool)
+            or not (1 <= apertura_pinza <= 100)
+        ):
+            raise ValueError("La apertura de pinza debe ser un entero entre 1 y 100, o None.")
+
+    if apertura_pinza is None or apertura_pinza >= 100:
+        if isinstance(comando_apertura, str):
+            limpio = comando_apertura.replace("\r", "").replace("\n", "").strip()
+            if limpio and "{apertura}" not in limpio:
+                return limpio.upper()
+        return "OPEN"
+
+    plantilla = (comando_apertura or PLANTILLA_APERTURA_DEFAULT).strip()
+    if "{apertura}" in plantilla:
+        cmd = plantilla.format(apertura=apertura_pinza)
+    else:
+        cmd = plantilla
+    return cmd.replace("\r", "").replace("\n", "").strip().upper()
 
 
 def generar_secuencia_movimiento(
@@ -93,6 +245,8 @@ def generar_secuencia_movimiento(
     punto_reposo: str = "0",
     punto_captura: str = "CAP",
     punto_promocion: str = "PROMO",
+    apertura_pinza: Optional[int] = None,
+    comando_apertura: Optional[str] = None,
 ) -> List[str]:
     """Traduce una jugada legal de ajedrez a comandos ACL en mayúsculas para el Scorbot.
 
@@ -107,8 +261,11 @@ def generar_secuencia_movimiento(
     reposo = str(punto_reposo).strip().upper()
     captura = str(punto_captura).strip().upper()
     promo = str(punto_promocion).strip().upper()
+    cmd_abrir = resolver_comando_apertura(
+        apertura_pinza=apertura_pinza, comando_apertura=comando_apertura
+    )
 
-    comandos: List[str] = ["OPEN"]
+    comandos: List[str] = [cmd_abrir]
 
     # 1. Retirar pieza capturada (al paso o en casilla de destino)
     if tablero_antes.is_en_passant(movimiento):
@@ -117,9 +274,9 @@ def generar_secuencia_movimiento(
             chess.square_rank(movimiento.from_square),
         )
         coord_cap = chess.square_name(casilla_capturada).upper()
-        comandos.extend([f"MOVE {coord_cap}", "CLOSE", f"MOVE {captura}", "OPEN"])
+        comandos.extend([f"MOVE {coord_cap}", "CLOSE", f"MOVE {captura}", cmd_abrir])
     elif tablero_antes.is_capture(movimiento):
-        comandos.extend([f"MOVE {destino}", "CLOSE", f"MOVE {captura}", "OPEN"])
+        comandos.extend([f"MOVE {destino}", "CLOSE", f"MOVE {captura}", cmd_abrir])
 
     # 2. Desplazar la pieza (o cambiar peón por pieza promocionada)
     if movimiento.promotion is not None:
@@ -128,15 +285,15 @@ def generar_secuencia_movimiento(
                 f"MOVE {origen}",
                 "CLOSE",
                 f"MOVE {captura}",
-                "OPEN",
+                cmd_abrir,
                 f"MOVE {promo}",
                 "CLOSE",
                 f"MOVE {destino}",
-                "OPEN",
+                cmd_abrir,
             ]
         )
     else:
-        comandos.extend([f"MOVE {origen}", "CLOSE", f"MOVE {destino}", "OPEN"])
+        comandos.extend([f"MOVE {origen}", "CLOSE", f"MOVE {destino}", cmd_abrir])
 
     # 3. Completar movimiento de la torre en caso de enroque
     if tablero_antes.is_castling(movimiento):
@@ -146,7 +303,7 @@ def generar_secuencia_movimiento(
             torre_origen, torre_destino = ("H1", "F1") if es_corto else ("A1", "D1")
         else:
             torre_origen, torre_destino = ("H8", "F8") if es_corto else ("A8", "D8")
-        comandos.extend([f"MOVE {torre_origen}", "CLOSE", f"MOVE {torre_destino}", "OPEN"])
+        comandos.extend([f"MOVE {torre_origen}", "CLOSE", f"MOVE {torre_destino}", cmd_abrir])
 
     # 4. Retirar brazo a posición de reposo para liberar la cámara
     comandos.append(f"MOVE {reposo}")
@@ -166,6 +323,10 @@ class ControladorScorbot:
         punto_reposo: str = "0",
         punto_captura: str = "CAP",
         punto_promocion: str = "PROMO",
+        apertura_pinza: Optional[int] = None,
+        comando_apertura: Optional[str] = None,
+        cargar_config_pinza: bool = False,
+        mostrar_serial: bool = True,
     ):
         self.simulacion = bool(simulacion)
         self.puerto = puerto
@@ -175,8 +336,28 @@ class ControladorScorbot:
         self.punto_reposo = punto_reposo
         self.punto_captura = punto_captura
         self.punto_promocion = punto_promocion
+        self.mostrar_serial = bool(mostrar_serial)
+        if cargar_config_pinza and apertura_pinza is None:
+            ap_cfg, cmd_cfg = leer_config_pinza()
+            self.apertura_pinza = ap_cfg
+            self.comando_apertura = comando_apertura or cmd_cfg
+        else:
+            self.apertura_pinza = apertura_pinza
+            self.comando_apertura = comando_apertura
         self.ser = serial.Serial()
         self.historial_comandos: List[str] = []
+
+    @property
+    def comando_abrir_pinza(self) -> str:
+        return resolver_comando_apertura(self.apertura_pinza, self.comando_apertura)
+
+    def abrir_pinza(self) -> str:
+        """Abre la pinza usando la apertura total o parcial configurada."""
+        return self.enviar_comando(self.comando_abrir_pinza)
+
+    def cerrar_pinza(self) -> str:
+        """Cierra la pinza del Scorbot."""
+        return self.enviar_comando("CLOSE")
 
     @property
     def conectado(self) -> bool:
@@ -214,7 +395,7 @@ class ControladorScorbot:
 
             if self.ser.is_open:
                 time.sleep(1.2)
-                self.enviar_comando("CON")
+                self.enviar_comando("CON", timeout_resp=3.0, timeout_total=3.0)
                 print(f"[OK] Scorbot conectado en {self.puerto} (motores energizados).")
                 return True
         except (serial.SerialException, OSError) as error:
@@ -234,21 +415,35 @@ class ControladorScorbot:
         except (serial.SerialException, OSError) as error:
             print(f"[!] Error al desconectar Scorbot: {error}")
 
-    def enviar_comando(self, cmd: str) -> str:
+    def enviar_comando(
+        self,
+        cmd: str,
+        timeout_resp: float = 0.5,
+        timeout_total: Optional[float] = None,
+    ) -> str:
         cmd_limpio = cmd.replace("\r", "").replace("\n", "").strip()
         if not cmd_limpio:
             return ""
 
         self.historial_comandos.append(cmd_limpio)
         if self.simulacion:
-            print(f"[SIMULACIÓN SCORBOT] -> {cmd_limpio}\\r")
+            if self.mostrar_serial:
+                print(f"[SIMULACIÓN SCORBOT] -> {cmd_limpio}\\r")
             return ""
 
         if not self.ser.is_open:
             raise serial.SerialException("El puerto serial del Scorbot no está abierto.")
 
-        print(f"-> [Scorbot]: {cmd_limpio}")
-        return enviar_instruccion(self.ser, cmd_limpio, pausa_char=self.pausa_char)
+        if self.mostrar_serial:
+            print(f"-> [Scorbot]: {cmd_limpio}")
+        return enviar_instruccion(
+            self.ser,
+            cmd_limpio,
+            pausa_char=self.pausa_char,
+            timeout_resp=timeout_resp,
+            timeout_total=timeout_total,
+            mostrar_serial=self.mostrar_serial,
+        )
 
     def ejecutar_secuencia(
         self, comandos: List[str], espera_entre_comandos: Optional[float] = None
@@ -274,11 +469,18 @@ class ControladorScorbot:
             punto_reposo=self.punto_reposo,
             punto_captura=self.punto_captura,
             punto_promocion=self.punto_promocion,
+            apertura_pinza=self.apertura_pinza,
+            comando_apertura=self.comando_apertura,
         )
         san = tablero_antes.san(movimiento)
         modo = "SIMULACIÓN" if self.simulacion else f"SCORBOT ({self.puerto})"
-        print(f"\n=== Ejecución física [{modo}] para {san} ({movimiento.uci()}) ===")
-        self.ejecutar_secuencia(comandos)
+        if self.mostrar_serial:
+            print(f"\n=== Ejecución física [{modo}] para {san} ({movimiento.uci()}) ===")
+            self.ejecutar_secuencia(comandos)
+        else:
+            print(f"[Robot] Ejecutando {san} ({movimiento.uci()})...")
+            self.ejecutar_secuencia(comandos)
+            print("[Robot] Movimiento completado.")
         return comandos
 
 
@@ -313,7 +515,9 @@ def iniciar_gui() -> None:
             ventana.update()
             time.sleep(1.2)  # Pausa de estabilización requerida en macOS
 
-            resp_con = enviar_instruccion(serial_port, "CON")
+            resp_con = enviar_instruccion(
+                serial_port, "CON", timeout_resp=3.0, timeout_total=3.0
+            )
             lbl_estado.config(text="Conectado", bg="#2E7D32")
             txt_recibidos.delete(1.0, tk.END)
             txt_recibidos.insert(tk.END, f"--- Conectado a {puerto} ---\n{resp_con}\n")
@@ -482,6 +686,46 @@ def iniciar_gui() -> None:
         )
         btn.place(x=30, y=y_offset, width=115, height=28)
         y_offset += 34
+
+    apertura_guardada, plantilla_guardada = leer_config_pinza()
+    lbl_pinza = tk.Label(
+        ventana,
+        text="Apertura pinza (%)",
+        bg="#ECEFF1",
+        fg="#37474F",
+        font=("Helvetica", 9, "bold"),
+    )
+    lbl_pinza.place(x=30, y=366)
+    combo_pinza = ttk.Combobox(
+        ventana,
+        values=["MAX (OPEN)", "25", "35", "45", "55", "65", "75"],
+    )
+    combo_pinza.place(x=30, y=388, width=115, height=26)
+    combo_pinza.set(str(apertura_guardada) if apertura_guardada is not None else "MAX (OPEN)")
+
+    def click_apertura_parcial():
+        raw = combo_pinza.get().strip().upper()
+        if raw in ("", "MAX (OPEN)", "MAX", "OPEN", "100"):
+            apertura = None
+        else:
+            try:
+                apertura = int(raw)
+                if not (1 <= apertura <= 99):
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(
+                    "Valor inválido",
+                    "Ingresa un entero de 1 a 99 (%) o 'MAX (OPEN)'.",
+                )
+                return
+        guardar_config_pinza(apertura)
+        cmd = resolver_comando_apertura(apertura, plantilla_guardada)
+        ejecutar_comando_directo(cmd)
+
+    btn_pinza_parcial = ttk.Button(
+        ventana, text="Abrir Parcial", command=click_apertura_parcial
+    )
+    btn_pinza_parcial.place(x=30, y=420, width=115, height=28)
 
     lbl_env = tk.Label(
         ventana, text="Datos Enviados", bg="#ECEFF1", fg="#37474F", font=("Helvetica", 10, "bold")

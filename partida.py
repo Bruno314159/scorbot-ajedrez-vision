@@ -1,6 +1,6 @@
 """Seguimiento legal de partidas y ciclo Persona vs IA (Humano vs Scorbot)."""
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 import chess
 
@@ -8,6 +8,73 @@ from comunicacion_serial import ControladorScorbot, generar_secuencia_movimiento
 from motor_ajedrez import MotorAjedrez
 
 TIPOS = {"p": "PEO", "n": "CAB", "b": "ALF", "r": "TOR", "q": "REI", "k": "REY"}
+
+POSICIONES_PREDEFINIDAS: Dict[str, Dict[str, str]] = {
+    "despejado": {
+        "nombre": "Prueba despejada (6 piezas separadas)",
+        "fen": "8/2r4k/4q3/8/3Q4/8/1K3R2/8 w - - 0 1",
+    },
+    "final": {
+        "nombre": "Final simple (4 piezas: Reyes y Torres)",
+        "fen": "8/6k1/3r4/8/8/5R2/2K5/8 w - - 0 1",
+    },
+    "medio": {
+        "nombre": "Medio juego despejado (8 piezas)",
+        "fen": "8/6k1/1n1r4/5p2/2P5/4R3/1K4N1/8 w - - 0 1",
+    },
+}
+
+
+def validar_fen(fen: str, permitir_terminada: bool = False) -> chess.Board:
+    """Valida un string FEN (o clave de POSICIONES_PREDEFINIDAS) y retorna su `chess.Board`."""
+    if not isinstance(fen, str) or not fen.strip():
+        raise ValueError("El FEN inicial no puede estar vacío.")
+
+    clave = fen.strip().lower()
+    fen_real = POSICIONES_PREDEFINIDAS[clave]["fen"] if clave in POSICIONES_PREDEFINIDAS else fen.strip()
+    try:
+        tablero = chess.Board(fen_real)
+    except ValueError as error:
+        raise ValueError(f"FEN inválido ({fen!r}): {error}") from error
+
+    if not tablero.is_valid():
+        raise ValueError(
+            f"La posición FEN no es legal en ajedrez (revisa reyes o jaques): {fen_real!r}"
+        )
+    if not permitir_terminada and tablero.is_game_over():
+        raise ValueError(f"La posición FEN ya corresponde a una partida terminada: {fen_real!r}")
+    return tablero
+
+
+def _casilla_a_img(casilla: int, blancas_abajo: bool = True) -> Tuple[int, int]:
+    rango = chess.square_rank(casilla)
+    columna = chess.square_file(casilla)
+    if blancas_abajo:
+        return (7 - rango, columna)
+    return (rango, 7 - columna)
+
+
+def casillas_afectadas_movimiento(
+    tablero: chess.Board, movimiento: chess.Move, blancas_abajo: bool = True
+) -> Set[Tuple[int, int]]:
+    """Devuelve el conjunto de coordenadas (fila_img, col_img) que cambian con `movimiento`."""
+    afectadas = {
+        _casilla_a_img(movimiento.from_square, blancas_abajo),
+        _casilla_a_img(movimiento.to_square, blancas_abajo),
+    }
+    if tablero.is_en_passant(movimiento):
+        casilla_cap = chess.square(
+            chess.square_file(movimiento.to_square),
+            chess.square_rank(movimiento.from_square),
+        )
+        afectadas.add(_casilla_a_img(casilla_cap, blancas_abajo))
+    elif tablero.is_castling(movimiento):
+        fila_rey = chess.square_rank(movimiento.from_square)
+        es_corto = chess.square_file(movimiento.to_square) == 6
+        col_orig, col_dest = (7, 5) if es_corto else (0, 3)
+        afectadas.add(_casilla_a_img(chess.square(col_orig, fila_rey), blancas_abajo))
+        afectadas.add(_casilla_a_img(chess.square(col_dest, fila_rey), blancas_abajo))
+    return afectadas
 SIMBOLOS_ASCII = {
     "P": "P",
     "N": "C",
@@ -117,6 +184,8 @@ class SeguimientoPartida:
         blancas_abajo: Optional[bool] = None,
         motor: Optional[MotorAjedrez] = None,
         controlador_robot: Optional[ControladorScorbot] = None,
+        fen_inicial: Optional[str] = None,
+        tiempo_confirmacion: float = 0.6,
     ):
         self.color_humano = color_humano
         self.color_ia = (not color_humano) if color_humano is not None else None
@@ -127,12 +196,22 @@ class SeguimientoPartida:
 
         self.motor = motor if (motor is not None or color_humano is None) else MotorAjedrez()
         self.controlador_robot = controlador_robot
+        self.tiempo_confirmacion = max(0.1, float(tiempo_confirmacion))
 
-        self.tablero = chess.Board()
+        self.tablero = validar_fen(fen_inicial) if fen_inicial else chess.Board()
+        self.fen_inicial = self.tablero.fen()
         self.historial = []
         self.iniciada = False
-        self.estado = "Coloca la posicion inicial y retira las manos."
+        if fen_inicial:
+            self.estado = (
+                f"Coloca la posicion personalizada ({len(self.tablero.piece_map())} piezas) "
+                "y retira las manos."
+            )
+        else:
+            self.estado = "Coloca la posicion inicial y retira las manos."
         self.ultimo_movimiento = None
+        self.ultima_jugada_humano_corta: Optional[str] = None
+        self.ultima_jugada_ia_corta: Optional[str] = None
         self.ultima_jugada_ia: Optional[str] = None
         self.ultima_secuencia_acl = []
         self.esperando_tablero_ia = False
@@ -166,8 +245,7 @@ class SeguimientoPartida:
         self.ultima_muestra = None
 
     def _estable(self, candidato, ahora):
-        # Tres muestras durante >=0.6s rechazan impulsos aislados. El tiempo
-        # real evita que una cámara rápida confirme antes que una lenta.
+        # Tres muestras durante >= tiempo_confirmacion rechazan impulsos aislados.
         # Huecos >1s o timestamps repetidos no cuentan como evidencia continua.
         if self.ultima_muestra is not None and ahora <= self.ultima_muestra:
             return False
@@ -179,7 +257,18 @@ class SeguimientoPartida:
             self.candidato, self.desde, self.muestras = candidato, ahora, 0
         self.ultima_muestra = ahora
         self.muestras += 1
-        return self.muestras >= 3 and ahora - self.desde >= 0.6
+        return self.muestras >= 3 and ahora - self.desde >= self.tiempo_confirmacion
+
+    def progreso_confirmacion(self, ahora: float) -> Tuple[float, Optional[str]]:
+        """Devuelve (progreso 0..1, candidato) de la estabilización actual para el HUD."""
+        if (
+            self.candidato is None
+            or self.ultima_muestra is None
+            or (ahora - self.ultima_muestra) > 1.0
+        ):
+            return (0.0, None)
+        progreso = (ahora - self.desde) / self.tiempo_confirmacion
+        return (min(1.0, max(0.0, progreso)), self.candidato)
 
     @staticmethod
     def _coincide(observada, esperada, previa=None):
@@ -234,6 +323,136 @@ class SeguimientoPartida:
             "Jugada ilegal o lectura inconsistente. Verifica las piezas y reintenta.",
         )
 
+    def deducir_jugada_por_diferencia(
+        self,
+        matriz_actual,
+        puntajes_diff=None,
+        umbral_diff: float = 18.0,
+    ) -> Tuple[str, Any, str]:
+        """Deduce una jugada legal combinando reconocimiento de piezas y diferencias entre frames."""
+        if matriz_actual is not None:
+            if len(matriz_actual) != 8 or any(len(fila) != 8 for fila in matriz_actual):
+                return ("invalida", None, "Observación inválida (no tiene formato 8x8).")
+            res, dato, msg = self.deducir_jugada(matriz_actual)
+            if res == "jugada":
+                return (res, dato, msg)
+            if res == "sin_cambio":
+                if puntajes_diff is None or not any(
+                    float(puntajes_diff[f][c]) >= umbral_diff
+                    for f in range(8)
+                    for c in range(8)
+                ):
+                    return (res, dato, msg)
+        elif puntajes_diff is None:
+            return ("invalida", None, "Se requiere matriz o mapa de diferencias 8x8.")
+
+        if self.tablero.is_game_over():
+            return ("sin_cambio", None, "La partida ya terminó.")
+
+        cambiadas: Optional[Set[Tuple[int, int]]] = None
+        if puntajes_diff is not None:
+            if len(puntajes_diff) != 8 or any(len(fila) != 8 for fila in puntajes_diff):
+                return ("invalida", None, "Mapa de diferencias inválido (no tiene formato 8x8).")
+            cambiadas = {
+                (f, c)
+                for f in range(8)
+                for c in range(8)
+                if float(puntajes_diff[f][c]) >= umbral_diff
+            }
+            if not cambiadas and matriz_actual is None:
+                return ("sin_cambio", None, "No se detectaron diferencias entre frames.")
+
+        def _ok_occ(siguiente_mat, afectadas) -> bool:
+            if matriz_actual is None:
+                return True
+            for f in range(8):
+                for c in range(8):
+                    val = matriz_actual[f][c]
+                    esp = siguiente_mat[f][c]
+                    if bool(val) != bool(esp):
+                        return False
+                    if (f, c) not in afectadas and val not in ("", "?") and val != esp:
+                        return False
+            return True
+
+        def _ok_diff(afectadas) -> bool:
+            if cambiadas is None:
+                return True
+            if afectadas == cambiadas:
+                return True
+            if afectadas.issubset(cambiadas) and len(cambiadas) > len(afectadas):
+                ordenadas = sorted(
+                    ((float(puntajes_diff[f][c]), (f, c)) for f in range(8) for c in range(8)),
+                    key=lambda item: item[0],
+                    reverse=True,
+                )
+                top_n = {coord for _, coord in ordenadas[: len(afectadas)]}
+                if top_n == afectadas:
+                    min_af = min(float(puntajes_diff[f][c]) for f, c in afectadas)
+                    max_fuera = max(
+                        float(puntajes_diff[f][c])
+                        for f in range(8)
+                        for c in range(8)
+                        if (f, c) not in afectadas
+                    )
+                    return min_af > max_fuera
+            return False
+
+        candidatos = []
+        legales = list(self.tablero.legal_moves)
+        for mov in legales:
+            afectadas = casillas_afectadas_movimiento(self.tablero, mov, self.blancas_abajo)
+            if not _ok_diff(afectadas):
+                continue
+            siguiente = self.tablero.copy(stack=False)
+            siguiente.push(mov)
+            siguiente_mat = matriz_posicion(siguiente, self.blancas_abajo)
+            if _ok_occ(siguiente_mat, afectadas):
+                candidatos.append(mov)
+
+        if not candidatos and cambiadas is not None:
+            for mov in legales:
+                afectadas = casillas_afectadas_movimiento(self.tablero, mov, self.blancas_abajo)
+                if afectadas == cambiadas:
+                    candidatos.append(mov)
+
+        if len(candidatos) > 1 and all(
+            m.promotion is not None
+            and m.from_square == candidatos[0].from_square
+            and m.to_square == candidatos[0].to_square
+            for m in candidatos
+        ):
+            if matriz_actual is not None:
+                df, dc = _casilla_a_img(candidatos[0].to_square, self.blancas_abajo)
+                obs_dest = matriz_actual[df][dc]
+                if obs_dest not in ("", "?"):
+                    bando = "_B" if self.tablero.turn == chess.WHITE else "_N"
+                    filtrados = [
+                        m
+                        for m in candidatos
+                        if TIPOS[chess.piece_symbol(m.promotion)] + bando == obs_dest
+                    ]
+                    if filtrados:
+                        candidatos = filtrados
+            if len(candidatos) > 1:
+                reinas = [m for m in candidatos if m.promotion == chess.QUEEN]
+                if reinas:
+                    candidatos = [reinas[0]]
+
+        if len(candidatos) == 1:
+            return ("jugada", candidatos[0], "")
+        if len(candidatos) > 1:
+            return (
+                "ambigua",
+                candidatos,
+                "Lectura ambigua (varias jugadas legales compatibles). Reintenta la captura.",
+            )
+        return (
+            "ilegal",
+            None,
+            "Jugada ilegal o lectura inconsistente. Verifica las piezas y reintenta.",
+        )
+
     def aplicar_jugada(self, movimiento: chess.Move, es_ia: bool = False) -> str:
         """Valida y registra una jugada en el tablero interno y el historial."""
         if movimiento not in self.tablero.legal_moves:
@@ -246,6 +465,11 @@ class SeguimientoPartida:
         origen = chess.square_name(movimiento.from_square)
         destino = chess.square_name(movimiento.to_square)
         etiqueta = f"{numero}. {lado}{rol}: {origen} -> {destino} ({san})"
+        corta = f"{origen}->{destino}"
+        if es_ia:
+            self.ultima_jugada_ia_corta = corta
+        else:
+            self.ultima_jugada_humano_corta = corta
 
         self.tablero.push(movimiento)
         self.historial.append(etiqueta)
@@ -261,14 +485,21 @@ class SeguimientoPartida:
             self.estado = f"Registrado: {origen} -> {destino}"
         return etiqueta
 
-    def registrar_jugada_humana_desde_matriz(self, matriz) -> Tuple[Optional[str], str]:
+    def registrar_jugada_humana_desde_matriz(
+        self, matriz, puntajes_diff=None
+    ) -> Tuple[Optional[str], str]:
         """Deduce, valida y aplica la jugada del humano a partir de una captura única."""
         if self.tablero.is_game_over():
             return None, describir_fin_partida(self.tablero, self.color_humano) or "Partida terminada."
         if self.es_modo_ia and not self.es_turno_humano:
             return None, "Es el turno de la IA."
 
-        resultado, dato, mensaje = self.deducir_jugada(matriz)
+        if puntajes_diff is not None:
+            resultado, dato, mensaje = self.deducir_jugada_por_diferencia(
+                matriz, puntajes_diff=puntajes_diff
+            )
+        else:
+            resultado, dato, mensaje = self.deducir_jugada(matriz)
         if resultado != "jugada":
             return None, mensaje
 
@@ -316,7 +547,7 @@ class SeguimientoPartida:
             "fin_partida": fin,
         }
 
-    def observar(self, matriz, ahora):
+    def observar(self, matriz, ahora, puntajes_diff=None):
         if matriz is None or len(matriz) != 8 or any(len(fila) != 8 for fila in matriz):
             self.interrumpir()
             self.estado = "Sin observacion valida. Marca el tablero."
@@ -326,14 +557,16 @@ class SeguimientoPartida:
         if not self.iniciada:
             if not self._coincide(matriz, previa):
                 self.interrumpir()
-                self.estado = "Esperando posicion inicial completa y bien reconocida."
+                self.estado = "Esperando posicion inicial configurada y bien reconocida."
             elif self._estable("inicio", ahora):
                 self.iniciada = True
                 self.interrumpir()
-                if self.es_modo_ia and self.color_humano == chess.BLACK:
-                    self.estado = "Partida lista. Turno inicial de la IA (Blancas)..."
+                if self.es_modo_ia and self.es_turno_ia:
+                    turno_ia = "Blancas" if self.color_ia == chess.WHITE else "Negras"
+                    self.estado = f"Partida lista. Turno inicial de la IA ({turno_ia})..."
                 else:
-                    self.estado = "Partida lista. Juegan blancas."
+                    turno_txt = "blancas" if self.tablero.turn == chess.WHITE else "negras"
+                    self.estado = f"Partida lista. Juegan {turno_txt}."
             else:
                 self.estado = "Confirmando posicion inicial..."
             return None
@@ -362,7 +595,12 @@ class SeguimientoPartida:
                     self.estado = f"Juegan {turno}.{jaque}"
             return None
 
-        resultado, dato, _ = self.deducir_jugada(matriz)
+        if puntajes_diff is not None:
+            resultado, dato, _ = self.deducir_jugada_por_diferencia(
+                matriz, puntajes_diff=puntajes_diff
+            )
+        else:
+            resultado, dato, _ = self.deducir_jugada(matriz)
         if resultado != "jugada":
             self.interrumpir()
             if self.esperando_tablero_ia:
@@ -384,9 +622,11 @@ class SeguimientoPartida:
         self.esperando_tablero_ia = False
         return self.aplicar_jugada(movimiento, es_ia=False)
 
-    def observar_y_responder(self, matriz, ahora) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    def observar_y_responder(
+        self, matriz, ahora, puntajes_diff=None
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
         """Observa la jugada humana y, si queda en turno de la IA, ejecuta su respuesta."""
-        jugada_humana = self.observar(matriz, ahora)
+        jugada_humana = self.observar(matriz, ahora, puntajes_diff=puntajes_diff)
         respuesta_ia = None
         if self.iniciada and self.es_turno_ia:
             respuesta_ia = self.ejecutar_turno_ia()
